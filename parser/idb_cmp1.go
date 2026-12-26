@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Chromium IndexedDB LevelDB key coding constants (indexed_db_leveldb_coding.cc).
@@ -530,7 +531,10 @@ func compareValidIDBKeys(a, b []byte) (int, bool) {
 
 // CompareIDBKeys implements Chromium's idb_cmp1 key ordering. When malformed
 // keys appear, valid keys sort before malformed keys and malformed keys compare
-// bytewise to preserve a strict weak ordering.
+// bytewise to preserve a strict weak ordering. Truncated cursor-only or corrupt
+// keys (such as IndexData lacking a primary key, simple metadata keys with
+// trailing bytes, or >10-byte overlong varints) are ordered deterministically
+// without coalescing so corrupt records never merge distinct keys.
 func CompareIDBKeys(a, b []byte) int {
 	validA := validateIDBKeyStructure(a)
 	validB := validateIDBKeyStructure(b)
@@ -708,15 +712,75 @@ type IDBKeyInfo struct {
 	SequenceNumber  int64
 }
 
-func decodeUTF16BE(b []byte) string {
-	if len(b) == 0 || len(b)%2 != 0 {
+func decodeUTF16CodeUnit(b []byte, i int, bigEndian bool) uint16 {
+	if bigEndian {
+		return binary.BigEndian.Uint16(b[2*i : 2*i+2])
+	}
+	return binary.LittleEndian.Uint16(b[2*i : 2*i+2])
+}
+
+func decodeUTF16(b []byte, bigEndian bool) string {
+	n := len(b) / 2
+	if n == 0 || len(b)%2 != 0 {
 		return ""
 	}
-	u16 := make([]uint16, len(b)/2)
-	for i := range u16 {
-		u16[i] = binary.BigEndian.Uint16(b[2*i : 2*i+2])
+	utf8Len := 0
+	for i := 0; i < n; i++ {
+		r1 := decodeUTF16CodeUnit(b, i, bigEndian)
+		if 0xD800 <= r1 && r1 < 0xDC00 && i+1 < n {
+			if r2 := decodeUTF16CodeUnit(b, i+1, bigEndian); 0xDC00 <= r2 && r2 < 0xE000 {
+				utf8Len += 4
+				i++
+				continue
+			}
+		}
+		if 0xD800 <= r1 && r1 < 0xE000 {
+			utf8Len += 3
+		} else {
+			utf8Len += utf8.RuneLen(rune(r1))
+		}
 	}
-	return string(utf16.Decode(u16))
+	buf := make([]byte, 0, utf8Len)
+	for i := 0; i < n; i++ {
+		r1 := decodeUTF16CodeUnit(b, i, bigEndian)
+		if 0xD800 <= r1 && r1 < 0xDC00 && i+1 < n {
+			if r2 := decodeUTF16CodeUnit(b, i+1, bigEndian); 0xDC00 <= r2 && r2 < 0xE000 {
+				buf = utf8.AppendRune(buf, utf16.DecodeRune(rune(r1), rune(r2)))
+				i++
+				continue
+			}
+		}
+		if 0xD800 <= r1 && r1 < 0xE000 {
+			buf = utf8.AppendRune(buf, utf8.RuneError)
+		} else {
+			buf = utf8.AppendRune(buf, rune(r1))
+		}
+	}
+	return string(buf)
+}
+
+func decodeUTF16BE(b []byte) string {
+	return decodeUTF16(b, true)
+}
+
+// formatECMANumber formats IEEE-754 float64 values following ECMAScript
+// Number::toString fixed-vs-exponential thresholds ([1e-6, 1e21) in decimal
+// without scientific notation, -0.0 normalized to "0").
+func formatECMANumber(v float64) string {
+	switch {
+	case math.IsNaN(v):
+		return "NaN"
+	case v == 0:
+		return "0"
+	case math.IsInf(v, 1):
+		return "Infinity"
+	case math.IsInf(v, -1):
+		return "-Infinity"
+	}
+	if abs := math.Abs(v); abs >= 1e-6 && abs < 1e21 {
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(v, 'g', -1, 64)
 }
 
 func decodeIDBString(b []byte) (string, []byte, bool) {
@@ -736,13 +800,10 @@ func decodeIDBFloatText(b []byte, isDate bool) (string, string, []byte, bool) {
 		return "", "", b, false
 	}
 	if !isDate {
-		if v == 0 {
-			v = 0
-		}
-		return strconv.FormatFloat(v, 'g', -1, 64), "Number", b[8:], true
+		return formatECMANumber(v), "Number", b[8:], true
 	}
 	if math.IsInf(v, 0) || v > 1e16 || v < -1e16 {
-		return strconv.FormatFloat(v, 'g', -1, 64), "Date", b[8:], true
+		return formatECMANumber(v), "Date", b[8:], true
 	}
 	return time.UnixMilli(int64(v)).UTC().Format(time.RFC3339Nano), "Date", b[8:], true
 }

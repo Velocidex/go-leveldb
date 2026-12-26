@@ -3,6 +3,7 @@ package parser
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"math"
@@ -386,8 +387,7 @@ func TestDecodeIDBKeyAndValue(t *testing.T) {
 	v8Box = append(v8Box, '{', 4)
 	viBox := DecodeIDBValue(kiData, makeBlinkV21Envelope(1, v8Box, false))
 	mBox, ok := viBox.Value.(map[string]any)
-	if !ok || mBox["t"] != true || mBox["f"] != false || mBox["b"] != "5" ||
-		!reflect.DeepEqual(mBox["bref"], map[string]any{"$ref": uint64(3)}) {
+	if !ok || mBox["t"] != true || mBox["f"] != false || mBox["b"] != "5" || mBox["bref"] != "5" {
 		t.Fatalf("boxed primitives = %#v", viBox.Value)
 	}
 
@@ -491,5 +491,139 @@ func TestIDBValueBigIntOverflow32BitGuard(t *testing.T) {
 		if !ok || !strings.HasPrefix(s, "ff15") {
 			t.Fatalf("tag %q expected hex preview fallback, got %#v", tag, vi.Value)
 		}
+	}
+}
+
+func mustB64(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		t.Fatalf("base64 decode %q: %v", s, err)
+	}
+	return b
+}
+
+func TestIDBRealChrome159GoldenVectors(t *testing.T) {
+	// 1. ECMA-262 Number::toString formatting on real Chrome 159 (Blink v21 / V8 v16)
+	// large integer keys (>= 10^6) and numeric JSObject property names.
+	kiNum, ok := DecodeIDBKey(mustB64(t, "AAEBAQMAsH8GLUB5Qg=="))
+	if !ok || kiNum.Kind != "ObjectStoreData" || kiNum.UserKey != "1735214000123" {
+		t.Fatalf("numeric primary key = %+v, ok=%v", kiNum, ok)
+	}
+	viNum := DecodeIDBValue(kiNum, mustB64(t, "Av8V/gAAAAAAAAAAAAAAAP8Qb04AAADsUNvZQSIHdHNfcHJvcCIGbnVtSWR4SYqJeiICaWROALB/Bi1AeUJ7Aw=="))
+	mNum, ok := viNum.Value.(map[string]any)
+	if !ok || mNum["1735214000"] != "ts_prop" || mNum["numIdx"] != int64(1000005) {
+		t.Fatalf("numeric property object = %#v", viNum.Value)
+	}
+	kiIdx, ok := DecodeIDBKey(mustB64(t, "AAEBHwMAAAAAioQuQQADALB/Bi1AeUI="))
+	if !ok || kiIdx.UserKey != "1000005" || kiIdx.PrimaryKey != "1735214000123" {
+		t.Fatalf("numeric IndexData key = %+v, ok=%v", kiIdx, ok)
+	}
+	if viIdx := DecodeIDBValue(kiIdx, mustB64(t, "AgMAsH8GLUB5Qg==")); viIdx.Value != "1735214000123" {
+		t.Fatalf("numeric IndexData value = %+v", viIdx)
+	}
+	if got := formatECMANumber(math.Copysign(0, -1)); got != "0" {
+		t.Fatalf("formatECMANumber(-0.0) = %q, want 0", got)
+	}
+	if got := formatECMANumber(1e-6); got != "0.000001" {
+		t.Fatalf("formatECMANumber(1e-6) = %q, want 0.000001", got)
+	}
+	if got := formatECMANumber(1e20); got != "100000000000000000000" {
+		t.Fatalf("formatECMANumber(1e20) = %q", got)
+	}
+
+	// 2. JSMap colliding scalar keys (1 vs "1") preserve lossless key/value pairs.
+	kiMap, ok := DecodeIDBKey(mustB64(t, "AAEBAQENAG0AYQBwAF8AYwBvAGwAbABpAHMAaQBvAG4="))
+	if !ok || kiMap.UserKey != "map_collision" {
+		t.Fatalf("map_collision key = %+v", kiMap)
+	}
+	viMap := DecodeIDBValue(kiMap, mustB64(t, "A/8V/gAAAAAAAAAAAAAAAP8QO0kCIgdudW1fb25lIgExIgdzdHJfb25lOgQ="))
+	pairs, ok := viMap.Value.([]map[string]any)
+	if !ok || len(pairs) != 2 ||
+		pairs[0]["key"] != int64(1) || pairs[0]["value"] != "num_one" ||
+		pairs[1]["key"] != "1" || pairs[1]["value"] != "str_one" {
+		t.Fatalf("JSMap collision fallback = %#v", viMap.Value)
+	}
+
+	// 3. Shared Date and RegExp backreferences (^1, ^2) resolve directly to values.
+	kiShared, _ := DecodeIDBKey(mustB64(t, "AAEBAQEOAHMAaABhAHIAZQBkAF8AcwBjAGEAbABhAHIAcw=="))
+	viShared := DecodeIDBValue(kiShared, mustB64(t, "BP8V/gAAAAAAAAAAAAAAAP8QbyICZDFEAACgjSMrekIiAmQyXgEiAnIxUiIEYWIrYwMiAnIyXgJ7BA=="))
+	mShared, ok := viShared.Value.(map[string]any)
+	if !ok || mShared["d1"] != "2026-12-26T12:00:00Z" || mShared["d2"] != "2026-12-26T12:00:00Z" ||
+		mShared["r1"] != "/ab+c/(flags=3)" || mShared["r2"] != "/ab+c/(flags=3)" {
+		t.Fatalf("shared Date/RegExp = %#v", viShared.Value)
+	}
+
+	// 4. V8 kError ('r') with TypeError, stack, nested RangeError cause, and backreference.
+	kiErr, _ := DecodeIDBKey(mustB64(t, "AAEBAQEIAHYAOABfAGUAcgByAG8Acg=="))
+	viErr := DecodeIDBValue(kiErr, mustB64(t, "Bf8V/gAAAAAAAAAAAAAAAP8QbyIGc3RhdHVzIgVyZXRyeSIDZXJyclRtIhNvZmZsaW5lIHN5bmMgZmFpbGVkcyJDVHlwZUVycm9yOiBvZmZsaW5lIHN5bmMgZmFpbGVkCiAgICBhdCBodHRwOi8vMTI3LjAuMC4xOjU3MTE4LzozNzoxN2NyUm0iB2JhZCBzZXFzIjhSYW5nZUVycm9yOiBiYWQgc2VxCiAgICBhdCBodHRwOi8vMTI3LjAuMC4xOjU3MTE4LzozNzo2My4uIgZlcnJSZWZeAXsD"))
+	mErrRoot, ok := viErr.Value.(map[string]any)
+	if !ok || mErrRoot["status"] != "retry" ||
+		!reflect.DeepEqual(mErrRoot["errRef"], map[string]any{"$ref": uint64(1)}) {
+		t.Fatalf("v8_error root = %#v", viErr.Value)
+	}
+	errObj, ok := mErrRoot["err"].(map[string]any)
+	if !ok || errObj["name"] != "TypeError" || errObj["message"] != "offline sync failed" {
+		t.Fatalf("v8_error TypeError = %#v", mErrRoot["err"])
+	}
+	causeObj, ok := errObj["cause"].(map[string]any)
+	if !ok || causeObj["name"] != "RangeError" || causeObj["message"] != "bad seq" {
+		t.Fatalf("v8_error cause = %#v", errObj["cause"])
+	}
+
+	// 5. V8 kResizableArrayBuffer ('~') with ArrayBufferView wrapping ^1 and viewRef ^2.
+	kiRAB, _ := DecodeIDBKey(mustB64(t, "AAEBAQEGAHYAOABfAHIAYQBi"))
+	viRAB := DecodeIDBValue(kiRAB, mustB64(t, "Bv8V/gAAAAAAAAAAAAAAAP8QbyIDcmFifgQQ3q2+7yIEdmlld14BVkIBAgIiB3ZpZXdSZWZeAnsD"))
+	mRAB, ok := viRAB.Value.(map[string]any)
+	if !ok || !reflect.DeepEqual(mRAB["viewRef"], map[string]any{"$ref": uint64(2)}) {
+		t.Fatalf("v8_rab root = %#v", viRAB.Value)
+	}
+	rabObj, ok := mRAB["rab"].(map[string]any)
+	if !ok || rabObj["_type"] != "ResizableArrayBuffer" ||
+		rabObj["byte_length"] != 4 || rabObj["max_byte_length"] != uint64(16) ||
+		rabObj["preview_hex"] != "deadbeef" {
+		t.Fatalf("ResizableArrayBuffer = %#v", mRAB["rab"])
+	}
+	viewObj, ok := mRAB["view"].(map[string]any)
+	if !ok || viewObj["_type"] != "ArrayBufferView" || viewObj["view_tag"] != "B" ||
+		viewObj["byte_offset"] != uint64(1) || viewObj["byte_length"] != uint64(2) {
+		t.Fatalf("ArrayBufferView over ResizableArrayBuffer = %#v", mRAB["view"])
+	}
+
+	// 6. Blink FileSystemFileHandle (\n) and FileSystemDirectoryHandle (\N) with v21 trailer
+	// plus companion BlobEntry (index_id=3) FileSystemAccessHandle tokens.
+	kiFS, _ := DecodeIDBKey(mustB64(t, "AAEBAQEKAGYAcwBfAGgAYQBuAGQAbABlAHM="))
+	viFS := DecodeIDBValue(kiFS, mustB64(t, "B/8V/gAAAAAAAABIAAAAB/8QbyIEZmlsZVxuCnJlcG9ydC5wZGYAIgNkaXJcTgxldmlkZW5jZV9kaXIBIgdmaWxlUmVmXgF7A6AAAAACbk4="))
+	mFS, ok := viFS.Value.(map[string]any)
+	if !ok || !reflect.DeepEqual(mFS["fileRef"], map[string]any{"$ref": uint64(1)}) {
+		t.Fatalf("fs_handles root = %#v", viFS.Value)
+	}
+	fh, ok := mFS["file"].(map[string]any)
+	dh, ok2 := mFS["dir"].(map[string]any)
+	if !ok || !ok2 ||
+		fh["_host"] != "FileSystemFileHandle" || fh["name"] != "report.pdf" || fh["index"] != uint64(0) ||
+		dh["_host"] != "FileSystemDirectoryHandle" || dh["name"] != "evidence_dir" || dh["index"] != uint64(1) {
+		t.Fatalf("fs_handles entries = %#v", mFS)
+	}
+	kiFSBlob, ok := DecodeIDBKey(mustB64(t, "AAEBAwEKAGYAcwBfAGgAYQBuAGQAbABlAHM="))
+	if !ok || kiFSBlob.Kind != "BlobEntry" {
+		t.Fatalf("fs_handles BlobEntry key = %+v", kiFSBlob)
+	}
+	viFSBlob := DecodeIDBValue(kiFSBlob, mustB64(t, "AhAIABIMCgpyZXBvcnQucGRmAhIIARIOCgxldmlkZW5jZV9kaXI="))
+	if len(viFSBlob.ExternalBlobs) != 2 ||
+		viFSBlob.ExternalBlobs[0].Kind != "FileSystemAccessHandle" ||
+		viFSBlob.ExternalBlobs[1].Kind != "FileSystemAccessHandle" {
+		t.Fatalf("fs_handles BlobEntry = %+v", viFSBlob)
+	}
+
+	// 7. Pre-v16 Blink envelope (blinkVer=15 < 16) falls back cleanly to hex preview,
+	// and decodeUTF16 handles surrogate pairs and lone surrogates without panicking.
+	viLegacy := DecodeIDBValue(kiFS, []byte{0x01, 0xFF, 0x0F, 0xFF, 0x0D, '"', 0x02, 'o', 'k'})
+	if s, ok := viLegacy.Value.(string); !ok || s != "ff0fff0d22026f6b" {
+		t.Fatalf("legacy Blink v15 fallback = %#v (blinkVer=%d)", viLegacy.Value, viLegacy.BlinkVersion)
+	}
+	u16LE := []byte{0x3D, 0xD8, 0x80, 0xDE, 0x00, 0xD8, 'A', 0x00}
+	if got := decodeUTF16(u16LE, false); got != "🚀\uFFFD"+"A" {
+		t.Fatalf("decodeUTF16(LE) = %q", got)
 	}
 }

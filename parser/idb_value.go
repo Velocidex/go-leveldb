@@ -8,7 +8,6 @@ import (
 	"math/big"
 	"strconv"
 	"time"
-	"unicode/utf16"
 
 	"github.com/golang/snappy"
 )
@@ -374,10 +373,13 @@ func decodeBlinkAndV8SSV(out *IDBValueInfo, payload []byte) {
 		}
 	}
 
+	// Separate 0xFF V8 envelope requires Blink >= 16 (Chrome 58+,
+	// kMinVersionForSeparateEnvelope in v8_script_value_deserializer.cc);
+	// pre-v16 Blink interleaved incompatible legacy tags and falls back to hex.
 	for pos < v8Limit && payload[pos] == 0x00 {
 		pos++
 	}
-	if pos+1 >= v8Limit || payload[pos] != v8VersionTag {
+	if blinkVer < 16 || pos+1 >= v8Limit || payload[pos] != v8VersionTag {
 		out.Value = boundedHexPreview(payload)
 		return
 	}
@@ -397,8 +399,10 @@ func decodeBlinkAndV8SSV(out *IDBValueInfo, payload []byte) {
 }
 
 type ssvArrayBufferMarker struct {
-	preview string
-	byteLen int
+	preview    string
+	byteLen    int
+	maxByteLen uint64
+	resizable  bool
 }
 
 // ssvDecoder reads V8 ValueSerializer payloads using a sticky error state: once
@@ -522,21 +526,14 @@ func formatSSVScalarKey(k any) (string, bool) {
 	case int64:
 		return strconv.FormatInt(v, 10), true
 	case float64:
-		return strconv.FormatFloat(v, 'g', -1, 64), true
+		return formatECMANumber(v), true
 	default:
 		return "", false
 	}
 }
 
 func decodeUTF16LEString(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	u16 := make([]uint16, len(b)/2)
-	for i := range u16 {
-		u16[i] = binary.LittleEndian.Uint16(b[2*i : 2*i+2])
-	}
-	return string(utf16.Decode(u16))
+	return decodeUTF16(b, false)
 }
 
 func (d *ssvDecoder) addRef(v any) int {
@@ -548,6 +545,14 @@ func (d *ssvDecoder) addRef(v any) int {
 func (d *ssvDecoder) maybeWrapArrayBufferView(backing ssvArrayBufferMarker) any {
 	d.skipPadding()
 	if d.err || d.pos >= len(d.buf) || d.buf[d.pos] != 'V' {
+		if backing.resizable {
+			return map[string]any{
+				"_type":           "ResizableArrayBuffer",
+				"byte_length":     backing.byteLen,
+				"max_byte_length": backing.maxByteLen,
+				"preview_hex":     backing.preview,
+			}
+		}
 		return map[string]any{
 			"_type":       "ArrayBuffer",
 			"byte_length": backing.byteLen,
@@ -707,15 +712,26 @@ func (d *ssvDecoder) readValue(depth int) any {
 	case '\'':
 		return d.readJSSet(depth)
 	case 'B':
-		return d.readArrayBuffer()
+		return d.readArrayBuffer(false)
+	case '~':
+		return d.readArrayBuffer(true)
+	case 'r':
+		return d.readJSError(depth)
 	case '^':
 		refID := d.readUvarint()
 		if d.err || refID >= uint64(len(d.refs)) {
 			d.err = true
 			return nil
 		}
-		if ab, isAB := d.refs[refID].(ssvArrayBufferMarker); isAB {
-			return d.maybeWrapArrayBufferView(ab)
+		switch target := d.refs[refID].(type) {
+		case ssvArrayBufferMarker:
+			return d.maybeWrapArrayBufferView(target)
+		case bool, int64, float64:
+			return target
+		case string:
+			if len(target) <= 256 {
+				return target
+			}
 		}
 		return map[string]any{"$ref": refID}
 	case '\\':
@@ -785,10 +801,7 @@ func (d *ssvDecoder) readPropertyKey() string {
 		if d.err {
 			return ""
 		}
-		if s, ok := formatSafeJSONFloat(v).(string); ok {
-			return s
-		}
-		return strconv.FormatFloat(v, 'g', -1, 64)
+		return formatECMANumber(v)
 	default:
 		d.err = true
 		return ""
@@ -929,8 +942,10 @@ func (d *ssvDecoder) readJSMap(depth int) any {
 		for _, p := range pairs {
 			m[p.str] = p.val
 		}
-		d.refs[refIdx] = m
-		return m
+		if len(m) == len(pairs) {
+			d.refs[refIdx] = m
+			return m
+		}
 	}
 	list := make([]map[string]any, len(pairs))
 	for i, p := range pairs {
@@ -969,23 +984,74 @@ func (d *ssvDecoder) readJSSet(depth int) any {
 	return items
 }
 
-func (d *ssvDecoder) readArrayBuffer() any {
-	raw := d.readSliceU64(d.readUvarint())
+func (d *ssvDecoder) readArrayBuffer(resizable bool) any {
+	byteLen := d.readUvarint()
+	var maxByteLen uint64
+	if resizable {
+		maxByteLen = d.readUvarint()
+		if !d.err && byteLen > maxByteLen {
+			d.err = true
+			return nil
+		}
+	}
+	raw := d.readSliceU64(byteLen)
 	if d.err {
 		return nil
 	}
 	marker := ssvArrayBufferMarker{
-		preview: boundedHexPreview(raw),
-		byteLen: len(raw),
+		preview:    boundedHexPreview(raw),
+		byteLen:    len(raw),
+		maxByteLen: maxByteLen,
+		resizable:  resizable,
 	}
 	d.addRef(marker)
 	return d.maybeWrapArrayBufferView(marker)
 }
 
+// readJSError decodes V8 ValueSerializer::WriteJSError ('r') records
+// (v8/src/objects/value-serializer.cc ErrorTag subtags).
+func (d *ssvDecoder) readJSError(depth int) any {
+	refIdx := d.addRef(nil)
+	out := map[string]any{"_type": "Error", "name": "Error"}
+	for !d.err {
+		switch d.readByte() {
+		case 'E':
+			out["name"] = "EvalError"
+		case 'R':
+			out["name"] = "RangeError"
+		case 'F':
+			out["name"] = "ReferenceError"
+		case 'S':
+			out["name"] = "SyntaxError"
+		case 'T':
+			out["name"] = "TypeError"
+		case 'U':
+			out["name"] = "URIError"
+		case 'm':
+			d.skipPadding()
+			out["message"] = d.readStringByTag(d.readByte())
+		case 's':
+			d.skipPadding()
+			out["stack"] = d.readStringByTag(d.readByte())
+		case 'c':
+			out["cause"] = d.readValue(depth + 1)
+		case '.':
+			if d.err {
+				return nil
+			}
+			d.refs[refIdx] = out
+			return out
+		default:
+			d.err = true
+			return nil
+		}
+	}
+	return nil
+}
+
 func (d *ssvDecoder) readHostObject() any {
-	switch d.readByte() {
+	switch tag := d.readByte(); tag {
 	case 'i', 'e':
-		tag := d.buf[d.pos-1]
 		idx := d.readUvarint()
 		if d.err {
 			return nil
@@ -995,6 +1061,19 @@ func (d *ssvDecoder) readHostObject() any {
 			kind = "FileIndex"
 		}
 		out := map[string]any{"_host": kind, "index": idx}
+		d.addRef(out)
+		return out
+	case 'n', 'N': // Blink FileSystemFileHandle ('n') / FileSystemDirectoryHandle ('N')
+		nameBytes := d.readSliceU64(d.readUvarint())
+		idx := d.readUvarint()
+		if d.err {
+			return nil
+		}
+		kind := "FileSystemFileHandle"
+		if tag == 'N' {
+			kind = "FileSystemDirectoryHandle"
+		}
+		out := map[string]any{"_host": kind, "name": string(nameBytes), "index": idx}
 		d.addRef(out)
 		return out
 	case 'L':
