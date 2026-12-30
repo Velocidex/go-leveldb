@@ -20,8 +20,8 @@ Built for endpoint digital forensics and incident response (including Chromium a
 
 ## Scope & Non-Goals
 
-- Liveness reconciliation compares exact raw user-key bytes. For custom comparators (such as Chromium `idb_cmp1`), semantically equivalent keys with distinct byte encodings are tracked separately so no record is dropped.
-- **Non-goals**: Blink IndexedDB key decoding, V8 `SerializedScriptValue` deserialization, external `*.indexeddb.blob` reassembly, RocksDB formats (`0x88e241b785f4cff7` is explicitly flagged and rejected), point-lookup indexes, and write paths.
+- **Chromium `idb_cmp1` and IndexedDB records**: Implements `idb_cmp1` key ordering and canonicalization (`CompareIDBKeys`, `CanonicalizeIDBKey`) so `WalkStore` reconciles `-0.0`/`+0.0` and variable-width key prefixes, along with IndexedDB key, schema metadata, `BlobEntry`, and Blink/V8 `SerializedScriptValue` decoding (`DecodeIDBKey`, `DecodeIDBValue`).
+- **Non-goals**: External `*.indexeddb.blob` file reassembly, RocksDB formats (`0x88e241b785f4cff7` is explicitly flagged and rejected), point-lookup indexes, and write paths.
 
 ## Library Usage
 

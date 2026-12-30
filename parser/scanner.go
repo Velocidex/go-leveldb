@@ -196,14 +196,15 @@ func ScanFile(
 	return parseWALInternal(ctx, r, size, fileName, fileNum, hasNum, false, opts, warn, emit)
 }
 
-// WalkStore scans all LevelDB files in store, reconciling exact raw-key
-// liveness against CURRENT/MANIFEST before streaming every recoverable record
-// in deterministic order to emit.
+// WalkStore scans all LevelDB files in store, reconciling key liveness against
+// CURRENT/MANIFEST before streaming every recoverable record in deterministic
+// order to emit.
 //
-// Liveness reconciliation uses exact raw-key byte equality (comparator-agnostic).
-// For custom comparators like Chromium idb_cmp1, semantically equivalent keys
-// with distinct byte encodings are tracked as distinct raw keys so no record is
-// ever dropped.
+// Liveness reconciliation uses exact raw-key byte equality for default
+// comparators. When MANIFEST declares Chromium's idb_cmp1 comparator, valid
+// semantically equivalent keys (such as IEEE-754 -0.0/+0.0 or non-minimal
+// KeyPrefix/varint widths) are canonicalized via CanonicalizeIDBKey during
+// winner selection while malformed keys fall back to exact raw bytes.
 func WalkStore(
 	ctx context.Context,
 	store Store,
@@ -380,7 +381,7 @@ func WalkStore(
 					activeIncomplete = true
 					return nil
 				}
-				k := string(rec.Key)
+				k := reconcileKey(rec.Key, mState.Comparator)
 				cand := winnerCoord{
 					present:    true,
 					seq:        rec.Sequence,
@@ -438,7 +439,10 @@ func WalkStore(
 			if f.hasSnap && f.size < f.snapSize {
 				fileShrank = true
 			}
-			rec.Status = classifyRecord(rec, opts.RawOnly, mState.Indeterminate, activeIncomplete || fileShrank, winners)
+			rec.Status = classifyRecord(
+				rec, opts.RawOnly, mState.Indeterminate,
+				activeIncomplete || fileShrank, mState.Comparator, winners,
+			)
 			summary.RecordsEmitted++
 			if emit != nil {
 				if cbErr := emit(rec); cbErr != nil {
@@ -464,11 +468,19 @@ func WalkStore(
 	return summary, nil
 }
 
+func reconcileKey(key []byte, comparator string) string {
+	if comparator == "idb_cmp1" {
+		return string(CanonicalizeIDBKey(key))
+	}
+	return string(key)
+}
+
 func classifyRecord(
 	rec Record,
 	rawOnly bool,
 	manifestIndeterminate bool,
 	activeIncomplete bool,
+	comparator string,
 	winners map[string]winnerCoord,
 ) LivenessStatus {
 	if rawOnly {
@@ -483,7 +495,7 @@ func classifyRecord(
 	if !rec.CRCValid || !rec.SequenceValid || (rec.Type != RecordTypeValue && rec.Type != RecordTypeDeletion) {
 		return StatusIndeterminate
 	}
-	w, ok := winners[string(rec.Key)]
+	w, ok := winners[reconcileKey(rec.Key, comparator)]
 	if !ok || !w.present {
 		return StatusIndeterminate
 	}

@@ -89,3 +89,55 @@ func FuzzManifest(f *testing.F) {
 		_, _ = ParseManifest(context.Background(), &memFile{data: data}, int64(len(data)), "MANIFEST-000001", opts)
 	})
 }
+
+func FuzzIDBCmp1AndValue(f *testing.F) {
+	f.Add(
+		[]byte{0x00, 0x00, 0x00, 0x00, 0x00},
+		[]byte{0x00, 0x01, 0x01, 0x01, 0x03, 0, 0, 0, 0, 0, 0, 0, 0x80},
+		[]byte{0x00},
+	)
+	f.Add(
+		[]byte{0x00, 0x01, 0x00, 0x00, 0x32, 0x01, 0x00},
+		[]byte{0x00, 0x01, 0x01, 0x03, 0x01, 0x02, 0x00, 'i', 0x00, 'd'},
+		[]byte{0x01, 0xff, 0x15, 0xff, 0x0f, 'T'},
+	)
+	f.Add(
+		[]byte{0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 'k'},
+		[]byte{0x00},
+		[]byte{
+			0x01, 0xff, 0x15, 0xfe,
+			0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+			0x00, 0x00, 0x00, 0x01, 0x00,
+		},
+	)
+
+	f.Fuzz(func(t *testing.T, a, b, c []byte) {
+		if CompareIDBKeys(a, a) != 0 {
+			t.Fatalf("self-compare non-zero for %x", a)
+		}
+		ab := CompareIDBKeys(a, b)
+		ba := CompareIDBKeys(b, a)
+		if ab != -ba {
+			t.Fatalf("antisymmetry violated: cmp(a,b)=%d cmp(b,a)=%d", ab, ba)
+		}
+		bc := CompareIDBKeys(b, c)
+		ac := CompareIDBKeys(a, c)
+		if ab < 0 && bc < 0 && ac >= 0 {
+			t.Fatalf("transitivity (<) violated: %x, %x, %x", a, b, c)
+		}
+		if ab == 0 && bc == 0 && ac != 0 {
+			t.Fatalf("equivalence transitivity violated: %x, %x, %x", a, b, c)
+		}
+		ca := CanonicalizeIDBKey(a)
+		cb := CanonicalizeIDBKey(b)
+		if (ab == 0) != (string(ca) == string(cb)) {
+			t.Fatalf("canonical bijection violated: cmp=%d ca=%x cb=%x", ab, ca, cb)
+		}
+		if string(CanonicalizeIDBKey(ca)) != string(ca) {
+			t.Fatalf("canonical idempotence violated: %x", a)
+		}
+		if ki, ok := DecodeIDBKey(a); ok {
+			_ = DecodeIDBValue(ki, c)
+		}
+	})
+}
